@@ -88,38 +88,48 @@ Etcd: `localhost:2379`. Cassandra: `localhost:9042` (кластер из трё�
 - `GET /api/experiments/cassandra/compaction` —
   конфигурация compaction по таблицам журнала.
 
-### Эксперимент с отказом узла и repair
+### Воспроизводимый большой прогон и фактический отчёт
 
-1. Остановить один узел:
-   `docker stop library-cassandra-3`
-2. Выполнить запись/чтение в приложении (рабочий сценарий `QUORUM`/`ONE`).
-3. Поднять узел:
-   `docker start library-cassandra-3`
-4. Восстановить согласованность:
-   `docker exec -it library-cassandra-1 nodetool repair library_audit`
-5. Проверить состояние:
-   `docker exec -it library-cassandra-1 nodetool status`
+Запустите Docker Desktop и приложение, затем из PowerShell выполните:
 
-### Исследование влияния compaction
-
-Для таблицы, например `api_errors_by_component_hour`, сначала создайте события
-ошибок запросами к несуществующему `/api/events/{id}` и сбросьте memtable:
-
-```shell
-docker exec -it library-cassandra-1 nodetool flush library_audit api_errors_by_component_hour
-docker exec -it library-cassandra-1 nodetool tablestats library_audit.api_errors_by_component_hour
+```powershell
+$env:LAB_HTTP_USER = 'ivanova'
+$env:LAB_HTTP_PASSWORD = 'pass'
+./scripts/run-cassandra-lab.ps1
 ```
 
-`/api/experiments/cassandra/load` читает данные и не создаёт SSTable. Для
-контролируемого опыта можно временно отключить autocompaction, создать и сбросить
-несколько партий событий, снять `tablestats`, выполнить major compaction и снять
-статистику повторно. После опыта обязательно включить autocompaction.
+По умолчанию сценарий отправляет 100 000 API-запросов, делает 5 000 парных
+операций на профиль согласованности, 32 000 чтений ошибок, сравнивает `tablestats`
+до/после major compaction и проводит остановку/возврат узла с `nodetool repair`.
+Сценарий проверяет, что один узел выключен во время записи, затем возвращается
+в состояние `UN`, и проверяет наличие контрольного события после repair. Он
+временно отключает autocompaction только для error-таблицы и включает её обратно
+даже при ошибке.
 
-```shell
-docker exec -it library-cassandra-1 nodetool disableautocompaction library_audit api_errors_by_component_hour
-docker exec -it library-cassandra-1 nodetool compact library_audit api_errors_by_component_hour
-docker exec -it library-cassandra-1 nodetool enableautocompaction library_audit api_errors_by_component_hour
+Результаты каждого прогона сохраняются в новом каталоге
+`target/cassandra-lab-<timestamp>/`: Markdown-отчёт, JSON-метрики и исходный вывод
+`nodetool`. Перед использованием сценария проверьте его параметры в файле.
+Для отдельной контролируемой проверки восстановления локальной реплики выполните
+`./scripts/run-cassandra-repair-check.ps1`: скрипт сравнит локальные SSTable узла 3
+до и после repair, а также сохранит CQL trace и JSON рядом с артефактами прогона.
+
+### Выгрузить журнал REST-запросов
+
+Чтобы просмотреть отдельные обращения, задайте `LAB_HTTP_USER` и
+`LAB_HTTP_PASSWORD`, затем выполните:
+
+```powershell
+./scripts/export-cassandra-audit.ps1 -Component EventController -HoursBack 24 -Limit 100000
 ```
+
+Скрипт проходит все страницы API и сохраняет CSV (по умолчанию в `target/`),
+который можно открыть в Excel. В CSV есть время, метод, путь, HTTP-статус,
+задержка, текст ошибки и request ID. Рядом создаётся JSON-манифест с количеством
+выгруженных строк. `Limit` можно увеличить, если нужен более длинный интервал.
+
+Результаты фактического большого прогона, числовые сравнения и ограничения
+стенда собраны в [docs/cassandra-lab-results.md](docs/cassandra-lab-results.md).
+Проверка реализации и требований — в [docs/cassandra-lab-audit.md](docs/cassandra-lab-audit.md).
 
 ## Модель хранения
 

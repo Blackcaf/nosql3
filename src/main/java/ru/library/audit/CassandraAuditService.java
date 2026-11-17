@@ -13,9 +13,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -255,12 +257,20 @@ public class CassandraAuditService {
   public ConsistencyExperimentResult runConsistencyExperiment(int operations) {
     ensureInitialized();
     int ops = Math.max(10, Math.min(operations, 5_000));
-    List<ConsistencyProfileResult> profiles =
-        List.of(
-            runProfile("QUORUM/ONE", ConsistencyLevel.QUORUM, ConsistencyLevel.ONE, ops),
-            runProfile("ONE/ONE", ConsistencyLevel.ONE, ConsistencyLevel.ONE, ops),
-            runProfile("QUORUM/QUORUM", ConsistencyLevel.QUORUM, ConsistencyLevel.QUORUM, ops));
-    return new ConsistencyExperimentResult(ops, profiles);
+    List<ConsistencyProfile> profiles =
+        new ArrayList<>(
+            List.of(
+                new ConsistencyProfile("QUORUM/ONE", ConsistencyLevel.QUORUM, ConsistencyLevel.ONE),
+                new ConsistencyProfile("ONE/ONE", ConsistencyLevel.ONE, ConsistencyLevel.ONE),
+                new ConsistencyProfile(
+                    "QUORUM/QUORUM", ConsistencyLevel.QUORUM, ConsistencyLevel.QUORUM)));
+    Collections.shuffle(profiles, new Random(System.nanoTime()));
+    List<ConsistencyProfileResult> results = new ArrayList<>(profiles.size());
+    for (ConsistencyProfile profile : profiles) {
+      warmUpProfile(profile.writeLevel(), profile.readLevel());
+      results.add(runProfile(profile.name(), profile.writeLevel(), profile.readLevel(), ops));
+    }
+    return new ConsistencyExperimentResult(ops, results);
   }
 
   public LoadExperimentResult runLoadExperiment(
@@ -590,6 +600,19 @@ public class CassandraAuditService {
         percentile95(readLatencies));
   }
 
+  private void warmUpProfile(ConsistencyLevel writeLevel, ConsistencyLevel readLevel) {
+    for (int i = 0; i < 100; i++) {
+      String probeId = "warmup-" + UUID.randomUUID();
+      try {
+        session.execute(
+            insertProbe.bind(probeId, Instant.now(), "warmup").setConsistencyLevel(writeLevel));
+        session.execute(readProbe.bind(probeId).setConsistencyLevel(readLevel));
+      } catch (RuntimeException ignored) {
+        // Warm-up failures are excluded from the measured sample.
+      }
+    }
+  }
+
   private AuditLogEntry mapByComponentRow(Row row) {
     return new AuditLogEntry(
         row.getString("component"),
@@ -674,4 +697,7 @@ public class CassandraAuditService {
   }
 
   private record BucketChunk(List<AuditLogEntry> rows, String nextPagingState) {}
+
+  private record ConsistencyProfile(
+      String name, ConsistencyLevel writeLevel, ConsistencyLevel readLevel) {}
 }
