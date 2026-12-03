@@ -4,6 +4,7 @@ param(
   [ValidateRange(1, 100)] [int] $Batches = 10,
   [ValidateRange(1, 256)] [int] $Concurrency = 32,
   [ValidateRange(10, 5000)] [int] $ConsistencyOperations = 5000,
+  [ValidateRange(10, 5000)] [int] $OutageConsistencyOperations = 1000,
   [ValidateRange(1, 128)] [int] $ReadThreads = 32,
   [ValidateRange(1, 10000)] [int] $ReadsPerThread = 1000
 )
@@ -172,6 +173,17 @@ function Get-NodeCount {
   return [Regex]::Matches($Status, '(?m)^\s*UN\s+').Count
 }
 
+function Get-RackNames {
+  param([string] $Status)
+  $racks = foreach ($line in ($Status -split "`r?`n")) {
+    if ($line -match '^\s*UN\s+') {
+      $columns = $line.Trim() -split '\s+'
+      if ($columns.Count -gt 1) { $columns[-1] }
+    }
+  }
+  return @($racks | Sort-Object -Unique)
+}
+
 function Wait-ForNodeCount {
   param([int] $Expected, [int] $TimeoutSeconds = 180)
   $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
@@ -302,6 +314,12 @@ $nodeStatusBefore = Invoke-Nodetool 'library-cassandra-1' @('status')
 if ((Get-NodeCount $nodeStatusBefore) -ne 3) {
   throw "Expected three UN Cassandra nodes before the experiment.`n$nodeStatusBefore"
 }
+$racksBefore = @(Get-RackNames $nodeStatusBefore)
+if ($racksBefore.Count -ne 3) {
+  Write-Warning "Cassandra currently reports $($racksBefore.Count) distinct rack(s): $($racksBefore -join ', '). Existing volumes preserve rack identity; the compose environment change only applies to fresh node data."
+} else {
+  Write-Host "Cassandra runtime racks: $($racksBefore -join ', ')" -ForegroundColor Green
+}
 Save-Text 'nodetool-status-before.txt' $nodeStatusBefore
 
 $batchResults = [Collections.Generic.List[object]]::new()
@@ -315,6 +333,8 @@ $compactionAfter = $null
 $consistency = $null
 $load = $null
 $compactionConfig = $null
+$outageConsistency = $null
+$projectionRecovery = $null
 $failedNodeStopped = $false
 
 try {
@@ -378,6 +398,15 @@ Write-Host ("Чтение завершено за {0:N1} с: {1:N0} операц
 
 Write-Stage 'Чтение настроек compaction'
 $compactionConfig = Invoke-RestMethod -Uri "$BaseUrl/api/experiments/cassandra/compaction" -Headers $headers -TimeoutSec 60
+Write-Stage 'Эксперимент частичной записи и восстановления проекции'
+$projectionRecovery = Invoke-RestMethod -Method Post -Uri "$BaseUrl/api/experiments/cassandra/projections/recovery-demo" -Headers $headers -TimeoutSec 60
+Save-Text 'projection-recovery.json' ($projectionRecovery | ConvertTo-Json -Depth 10)
+if (-not $projectionRecovery.endpointMissingBeforeRecovery -or -not $projectionRecovery.endpointPresentAfterRecovery) {
+  throw 'Partial projection recovery experiment did not prove missing-before / present-after.'
+}
+Write-Host ("Проекция endpoint: отсутствовала до восстановления={0}; восстановлена={1}; присутствует после={2}." -f `
+  $projectionRecovery.endpointMissingBeforeRecovery, $projectionRecovery.endpointRecovered,
+  $projectionRecovery.endpointPresentAfterRecovery) -ForegroundColor Green
 
 # Exercise QUORUM writes while one replica is unavailable; always restart that node.
 try {
@@ -387,6 +416,17 @@ try {
   $failedNodeStopped = $true
   $nodeStatusDuringFailure = Wait-ForNodeCount 2 120
   Save-Text 'nodetool-status-during-failure.txt' $nodeStatusDuringFailure
+  Write-Stage "Сравнение четырёх CL-профилей при двух доступных узлах: $OutageConsistencyOperations пар на профиль"
+  $outageConsistency = Invoke-RestMethod -Method Post -Uri "$BaseUrl/api/experiments/cassandra/consistency/outage?operations=$OutageConsistencyOperations" -Headers $headers -TimeoutSec 900
+  Save-Text 'consistency-during-node-failure.json' ($outageConsistency | ConvertTo-Json -Depth 20)
+  foreach ($profile in $outageConsistency.profiles) {
+    Write-Host ("{0}: пары {1}/{2}; точные чтения {3}/{2}; stale={4}; missing={5}; unavailable write/read={6}/{7}; timeout write/read={8}/{9}; other errors write/read={10}/{11}; avg write/read={12:N3}/{13:N3} ms; p95={14:N3}/{15:N3} ms; {16:N1} ops/s" -f `
+      $profile.profile, $profile.successfulPairs, $profile.operations, $profile.correctReads,
+      $profile.staleReads, $profile.missingReads, $profile.writeUnavailable, $profile.readUnavailable,
+      $profile.writeTimeouts, $profile.readTimeouts, $profile.writeOtherErrors, $profile.readOtherErrors,
+      $profile.writeAvgMs, $profile.readAvgMs, $profile.writeP95Ms, $profile.readP95Ms,
+      $profile.throughputOpsPerSec) -ForegroundColor Green
+  }
   $failureWorkload = Invoke-WorkloadBatch 500 'REST-проверка при отказе узла'
   Save-RequestLog $failureWorkload (Join-Path $outputDirectory 'requests-during-node-failure.csv')
   Write-BatchSummary 'При отказе узла' $failureWorkload
@@ -429,6 +469,7 @@ $evidence = [ordered]@{
   baseUrl = $BaseUrl
   cassandraRelease = ($cqlVersion -join ' ')
   nodesBefore = (Get-NodeCount $nodeStatusBefore)
+  racksBefore = $racksBefore
   syntheticRequests = $RequestsPerBatch * $Batches
   requestsPerBatch = $RequestsPerBatch
   batches = $Batches
@@ -438,6 +479,8 @@ $evidence = [ordered]@{
   compactionBefore = $compactionBefore
   compactionAfter = $compactionAfter
   consistency = $consistency
+  consistencyDuringNodeFailure = $outageConsistency
+  projectionRecovery = $projectionRecovery
   load = $load
   compactionConfig = $compactionConfig
   outageNode = 'library-cassandra-3'

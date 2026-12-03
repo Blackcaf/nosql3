@@ -84,17 +84,54 @@ function Test-Node3LocalSstables {
     throw "Could not list node 3 SSTables: $($files -join ' ')"
   }
   foreach ($file in $files) {
-    $dump = & docker exec -w /opt/cassandra library-cassandra-3 java `
-      --add-exports=java.base/jdk.internal.ref=ALL-UNNAMED `
-      --add-opens=java.base/jdk.internal.ref=ALL-UNNAMED `
-      --add-opens=java.base/java.lang=ALL-UNNAMED `
-      -cp '/opt/cassandra/lib/*' org.apache.cassandra.tools.SSTableExport $file 2>&1
-    if ($LASTEXITCODE -ne 0) {
-      throw "SSTableExport failed for $file`: $($dump -join ' ')"
+    $previousErrorActionPreference = $ErrorActionPreference
+    $nativePreferenceVariable = Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue
+    try {
+      # Java 11 emits this compatibility warning on stderr. Windows PowerShell
+      # can turn native stderr into a terminating error under ErrorAction=Stop.
+      $ErrorActionPreference = 'Continue'
+      if ($null -ne $nativePreferenceVariable) {
+        $PSNativeCommandUseErrorActionPreference = $false
+      }
+      $dump = & docker exec -w /opt/cassandra library-cassandra-3 java `
+        --add-exports=java.base/jdk.internal.ref=ALL-UNNAMED `
+        --add-opens=java.base/jdk.internal.ref=ALL-UNNAMED `
+        --add-opens=java.base/java.lang=ALL-UNNAMED `
+        -cp '/opt/cassandra/lib/*' org.apache.cassandra.tools.SSTableExport $file 2>&1
+      $javaExitCode = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $previousErrorActionPreference
+      if ($null -ne $nativePreferenceVariable) {
+        $PSNativeCommandUseErrorActionPreference = $nativePreferenceVariable.Value
+      }
+    }
+    if ($javaExitCode -ne 0) {
+      $javaOutput = ($dump | ForEach-Object { [string] $_ }) -join [Environment]::NewLine
+      throw "SSTableExport failed for $file (exit $javaExitCode): $javaOutput"
     }
     if (($dump -join [Environment]::NewLine).Contains($ProbePath)) { return $true }
   }
   return $false
+}
+
+function Find-AuditProbe {
+  param([string] $ProbePath)
+  $pageToken = $null
+  for ($pageNumber = 1; $pageNumber -le 2000; $pageNumber++) {
+    $uri = "$BaseUrl/api/audit/errors?component=EventController&hoursBack=24&pageSize=500"
+    if (-not [string]::IsNullOrWhiteSpace($pageToken)) {
+      $uri += '&pageToken=' + [Uri]::EscapeDataString($pageToken)
+    }
+    $page = Invoke-RestMethod -Uri $uri -Headers $headers -TimeoutSec 60
+    $match = @($page.items | Where-Object { $_.path -eq $ProbePath } | Select-Object -First 1)
+    if ($match.Count -gt 0) { return $match[0] }
+    $pageToken = [string] $page.nextPageToken
+    if ([string]::IsNullOrWhiteSpace($pageToken)) { return $null }
+    if (($pageNumber % 20) -eq 0) {
+      Write-Host "Ищу проверочную ошибку в журнале: просмотрено страниц $pageNumber." -ForegroundColor DarkGray
+    }
+  }
+  throw 'Search for the repair probe exceeded 2,000 pages; increase the page limit or narrow the time range.'
 }
 
 $probePath = '/api/events/' + [guid]::NewGuid().ToString('D')
@@ -128,15 +165,20 @@ try {
   $statusAfterRestart = Wait-ForNodeCount 3 300
   Wait-ForNode3Cql 300
 
-  $page = Invoke-RestMethod -Uri "$BaseUrl/api/audit/errors?component=EventController&hoursBack=1&pageSize=200" -Headers $headers -TimeoutSec 60
-  $probe = @($page.items | Where-Object { $_.path -eq $probePath } | Select-Object -First 1)
-  if ($probe.Count -eq 0) { throw "The application did not return the outage probe: $probePath" }
-  $entry = $probe[0]
-  $eventDateTime = [DateTime]::Parse(
-    $entry.eventTime.ToString('o'),
-    [Globalization.CultureInfo]::InvariantCulture,
-    [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal)
-  $eventTime = [DateTimeOffset]::new([DateTime]::SpecifyKind($eventDateTime, [DateTimeKind]::Utc))
+  $entry = Find-AuditProbe $probePath
+  if ($null -eq $entry) { throw "The application did not return the outage probe after paging through the last 24 hours: $probePath" }
+  $eventTimeValue = $entry.eventTime
+  if ($eventTimeValue -is [DateTimeOffset]) {
+    $eventTime = $eventTimeValue
+  } elseif ($eventTimeValue -is [DateTime]) {
+    $eventTime = [DateTimeOffset]::new($eventTimeValue.ToUniversalTime())
+  } else {
+    $eventTime = [DateTimeOffset]::Parse(
+      [string] $eventTimeValue,
+      [Globalization.CultureInfo]::InvariantCulture,
+      [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal)
+  }
+  $eventTime = $eventTime.ToUniversalTime()
   $bucketStart = $eventTime.ToString('yyyy-MM-dd HH:00:00+0000', [Globalization.CultureInfo]::InvariantCulture)
   $eventTimeCql = $eventTime.ToString('yyyy-MM-dd HH:mm:ss.fff+0000', [Globalization.CultureInfo]::InvariantCulture)
   $requestId = [guid] $entry.requestId

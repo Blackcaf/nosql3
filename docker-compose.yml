@@ -67,7 +67,7 @@ services:
     environment:
       CASSANDRA_CLUSTER_NAME: library-cluster
       CASSANDRA_DC: datacenter1
-      CASSANDRA_RACK: rack1
+      CASSANDRA_RACK: rack2
       CASSANDRA_SEEDS: cassandra1
       CASSANDRA_NUM_TOKENS: 16
       MAX_HEAP_SIZE: 768M
@@ -94,7 +94,7 @@ services:
     environment:
       CASSANDRA_CLUSTER_NAME: library-cluster
       CASSANDRA_DC: datacenter1
-      CASSANDRA_RACK: rack1
+      CASSANDRA_RACK: rack3
       CASSANDRA_SEEDS: cassandra1
       CASSANDRA_NUM_TOKENS: 16
       MAX_HEAP_SIZE: 768M

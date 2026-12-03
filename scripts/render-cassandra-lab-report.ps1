@@ -31,10 +31,21 @@ $batchRows = foreach ($batch in $evidence.batchResults) {
 }
 $consistencyRows = foreach ($profile in $evidence.consistency.profiles) {
   $availability = $profile.successfulPairs / [Math]::Max(1, $profile.operations)
-  '| {0} | {1:N0}/{2:N0} | {3:N0}/{2:N0} | {4:P2} | {5:N3} | {6:N3} | {7:N3} | {8:N3} |' -f `
+  '| {0} | {1:N0}/{2:N0} | {3:N0}/{2:N0} | {4:P2} | {5:N0}/{2:N0} | {6:N0} | {7:N0} | {8:N0}/{9:N0} | {10:N0}/{11:N0} | {12:N0}/{13:N0} | {14:N3}/{15:N3} | {16:N3}/{17:N3} | {18:N1} |' -f `
     $profile.profile, $profile.writeSuccess, $profile.operations, $profile.readSuccess, `
-    $availability, $profile.writeAvgMs, $profile.writeP95Ms, `
-    $profile.readAvgMs, $profile.readP95Ms
+    $availability, $profile.correctReads, $profile.staleReads, $profile.missingReads, `
+    $profile.writeUnavailable, $profile.readUnavailable, $profile.writeTimeouts, $profile.readTimeouts, `
+    $profile.writeOtherErrors, $profile.readOtherErrors, $profile.writeAvgMs, $profile.writeP95Ms, `
+    $profile.readAvgMs, $profile.readP95Ms, $profile.throughputOpsPerSec
+}
+$outageConsistencyRows = foreach ($profile in $evidence.consistencyDuringNodeFailure.profiles) {
+  $availability = $profile.successfulPairs / [Math]::Max(1, $profile.operations)
+  '| {0} | {1:N0}/{2:N0} | {3:N0}/{2:N0} | {4:P2} | {5:N0} | {6:N0} | {7:N0}/{8:N0} | {9:N0}/{10:N0} | {11:N0}/{12:N0} | {13:N3} | {14:N3} | {15:N1} |' -f `
+    $profile.profile, $profile.writeSuccess, $profile.operations, $profile.correctReads, `
+    $availability, $profile.staleReads, $profile.missingReads, $profile.writeUnavailable,
+    $profile.readUnavailable, $profile.writeTimeouts, $profile.readTimeouts,
+    $profile.writeOtherErrors, $profile.readOtherErrors, $profile.writeAvgMs,
+    $profile.readAvgMs, $profile.throughputOpsPerSec
 }
 $load = $evidence.load
 $loadRow = '| {0:N0} | {1:N0} | {2} | {3:N3} | {4:N3} | {5:N2} |' -f `
@@ -68,13 +79,35 @@ $compactionRows = foreach ($metric in $compactionMetrics) {
 $compactionTable = $compactionRows -join [Environment]::NewLine
 $batchTable = $batchRows -join [Environment]::NewLine
 $consistencyTable = $consistencyRows -join [Environment]::NewLine
+$outageConsistencyTable = if ($evidence.consistencyDuringNodeFailure) {
+  $outageConsistencyRows -join [Environment]::NewLine
+} else {
+  '_Not included in this historical evidence. Re-run scripts/run-cassandra-lab.ps1 to collect it._'
+}
+$outageConsistencyDescription = if ($evidence.consistencyDuringNodeFailure) {
+  "The same four consistency profiles were measured while node 3 was stopped and two nodes remained UN. In this case the baseline is initialized with $($evidence.consistencyDuringNodeFailure.baselineWriteLevel) because ALL cannot succeed with a replica down. This is separate from the REST outage workload."
+} else {
+  'This scenario was added after the historical run represented by this evidence. Re-run scripts/run-cassandra-lab.ps1 to collect it.'
+}
+$projectionRecoverySummary = if ($evidence.projectionRecovery) {
+  "Missing before = $($evidence.projectionRecovery.endpointMissingBeforeRecovery); retry succeeded = $($evidence.projectionRecovery.endpointRecovered); present after = $($evidence.projectionRecovery.endpointPresentAfterRecovery)."
+} else {
+  'Not included in this historical evidence. Re-run scripts/run-cassandra-lab.ps1 to collect it.'
+}
 $consistencyJson = $evidence.consistency | ConvertTo-Json -Depth 20
 $compactionJson = $evidence.compactionConfig | ConvertTo-Json -Depth 10
 
-$repairNote = if ($evidence.probeVisibleBeforeRepair) {
+$repairNote = if ($null -eq $evidence.probeVisibleBeforeRepair) {
+  'Pre-repair API visibility was not retained in the interrupted run. The local-SSTable follow-up, if present, is the evidence for replica recovery.'
+} elseif ($evidence.probeVisibleBeforeRepair) {
   'The API read at ONE already returned the probe before repair. This confirms availability during recovery, but does not establish whether hints or the read replica supplied it before anti-entropy repair.'
 } else {
   'The API did not return the probe before repair; it returned the probe after repair. A per-node local read was not captured in this run, so treat this as supporting evidence rather than proof of which replica was repaired.'
+}
+$repairProbeSummary = if ($null -eq $evidence.outageProbeRowsAfterRepair) {
+  'The post-repair probe count was not retained in the interrupted run.'
+} else {
+  "Matching API rows after repair: $($evidence.outageProbeRowsAfterRepair)."
 }
 
 $report = @"
@@ -82,7 +115,7 @@ $report = @"
 
 Collected: $($evidence.collectedAt)  
 Cassandra: $cassandraVersion  
-Cluster: $($evidence.nodesBefore) nodes UN before experiment; $($evidence.nodesDuringFailure) UN during outage; $($evidence.nodesAfterRepair) UN after repair.
+Cluster: $($evidence.nodesBefore) nodes UN before experiment; runtime racks: $($evidence.racksBefore -join ', '); $($evidence.nodesDuringFailure) UN during outage; $($evidence.nodesAfterRepair) UN after repair.
 
 ## Dataset and REST write load
 
@@ -98,9 +131,11 @@ Per-batch data and counts are retained in evidence.json. One slower batch is vis
 
 Each profile ran 100 warm-up pairs followed by $($evidence.consistency.operations.ToString('N0')) measured sequential write/read pairs. Profile order was shuffled. Results describe this single local run.
 
-| Profile | Writes succeeded | Reads succeeded | Paired availability | Write avg ms | Write p95 ms | Read avg ms | Read p95 ms |
-|---|---:|---:|---:|---:|---:|---:|---:|
+| Profile | Writes succeeded | Reads succeeded | Pair availability | Exact payload reads | Stale reads | Missing reads | Unavailable write/read | Timeouts write/read | Other errors write/read | Write avg/p95 ms | Read avg/p95 ms | ops/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 $consistencyTable
+
+Each measured pair first wrote a unique baseline with $($evidence.consistency.baselineWriteLevel), overwrote it with a unique value at the tested write CL, then read at the tested read CL. `correctReads` counts only exact payload matches; `staleReads` counts a returned older/different payload; `missingReads` counts successful reads that returned no row. Unavailable errors and timeouts are reported separately.
 
 Raw response:
 ${fence}json
@@ -132,13 +167,27 @@ ${fence}
 
 ## Node failure and repair
 
-The scenario stopped library-cassandra-3, sent 500 more REST requests with the app configured for QUORUM writes, observed two UN nodes, restarted the failed node, waited for all three to become UN, and ran nodetool repair library_audit from node 1. The API returned the outage probe before repair: $($evidence.probeVisibleBeforeRepair). Matching rows after repair: $($evidence.outageProbeRowsAfterRepair).
+$outageConsistencyDescription
+
+| Profile | Writes succeeded | Exact-value reads | Pair availability | Stale reads | Missing reads | Unavailable write/read | Timeouts write/read | Other errors write/read | Write avg ms | Read avg ms | ops/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+$outageConsistencyTable
+
+Raw outage consistency results are in consistency-during-node-failure.json. An observed stale read is evidence from this run; zero stale reads does not establish a general guarantee for ONE reads.
+
+## Partial projection recovery
+
+The recovery demonstration deliberately writes all but the endpoint projection, confirms that it is absent, saves a repair-queue record, retries the idempotent write with the original request id, and checks that the endpoint projection is then present. Result: $projectionRecoverySummary This is application-level recovery, not an atomic Cassandra transaction. Raw result: projection-recovery.json.
+
+The scenario stopped library-cassandra-3, sent 500 more REST requests with the app configured for QUORUM writes, observed two UN nodes, restarted the failed node, waited for all three to become UN, and ran nodetool repair library_audit from node 1. $repairProbeSummary
 
 $repairNote
 
 $controlledRepairNote
 
 Repair output and node status snapshots are saved beside this report in evidence.json and nodetool-*.txt.
+
+The compose file declares the three nodes in rack1, rack2, and rack3. Cassandra persists rack identity in node data; existing volumes do not automatically adopt changed environment values. Check the `Rack` column in `nodetool status`; to demonstrate the new logical racks, start a fresh disposable cluster with clean Cassandra volumes. The three containers still share one physical host, so this is not physical rack fault tolerance.
 
 ## Reproduction notes
 

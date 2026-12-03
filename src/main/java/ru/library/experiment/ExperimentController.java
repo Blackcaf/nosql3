@@ -182,6 +182,24 @@ public class ExperimentController {
     return cassandra().runConsistencyExperiment(operations);
   }
 
+  @PostMapping("/cassandra/consistency/outage")
+  public CassandraAuditService.ConsistencyExperimentResult cassandraConsistencyDuringOutage(
+      @RequestParam(defaultValue = "200") int operations) {
+    return cassandra().runConsistencyOutageExperiment(operations);
+  }
+
+  @PostMapping("/cassandra/projections/recovery-demo")
+  public CassandraAuditService.ProjectionRecoveryResult cassandraProjectionRecoveryDemo() {
+    return cassandra().runProjectionRecoveryExperiment();
+  }
+
+  @PostMapping("/cassandra/projections/retry")
+  public CassandraAuditService.ProjectionRetryResult cassandraProjectionRetry(
+      @RequestParam(defaultValue = "24") int hoursBack,
+      @RequestParam(defaultValue = "100") int limit) {
+    return cassandra().retryPendingProjections(hoursBack, limit);
+  }
+
   @PostMapping("/cassandra/load")
   public CassandraAuditService.LoadExperimentResult cassandraLoad(
       @RequestParam String component,
