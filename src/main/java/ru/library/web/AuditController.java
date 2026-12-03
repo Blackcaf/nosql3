@@ -6,15 +6,15 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import ru.library.audit.AuditPage;
-import ru.library.audit.CassandraAuditService;
+import ru.library.audit.CassandraAuditQueryService;
 
 @RestController
 @RequestMapping("/api/audit")
 @ConditionalOnProperty(prefix = "library.cassandra", name = "enabled", havingValue = "true")
 public class AuditController {
-  private final CassandraAuditService service;
+  private final CassandraAuditQueryService service;
 
-  public AuditController(CassandraAuditService service) {
+  public AuditController(CassandraAuditQueryService service) {
     this.service = service;
   }
 

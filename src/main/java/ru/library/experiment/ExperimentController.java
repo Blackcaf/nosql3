@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.web.bind.annotation.*;
 import ru.library.audit.CassandraAuditService;
+import ru.library.audit.CassandraExperimentService;
 import ru.library.exception.ConflictException;
 import ru.library.exception.ValidationException;
 import ru.library.kv.KeyValueStore;
@@ -28,18 +29,21 @@ public class ExperimentController {
   private final EventService events;
   private final KeyValueStore store;
   private final ObjectProvider<CassandraAuditService> cassandraAudit;
+  private final ObjectProvider<CassandraExperimentService> cassandraExperiments;
 
   public ExperimentController(
       ViewCounterService counter,
       OrderService orders,
       EventService events,
       KvTemplate kv,
-      ObjectProvider<CassandraAuditService> cassandraAudit) {
+      ObjectProvider<CassandraAuditService> cassandraAudit,
+      ObjectProvider<CassandraExperimentService> cassandraExperiments) {
     this.counter = counter;
     this.orders = orders;
     this.events = events;
     this.store = kv.store();
     this.cassandraAudit = cassandraAudit;
+    this.cassandraExperiments = cassandraExperiments;
   }
 
   public record CounterResult(
@@ -179,13 +183,13 @@ public class ExperimentController {
   @PostMapping("/cassandra/consistency")
   public CassandraAuditService.ConsistencyExperimentResult cassandraConsistency(
       @RequestParam(defaultValue = "200") int operations) {
-    return cassandra().runConsistencyExperiment(operations);
+    return cassandraExperiments().runConsistencyExperiment(operations);
   }
 
   @PostMapping("/cassandra/consistency/outage")
   public CassandraAuditService.ConsistencyExperimentResult cassandraConsistencyDuringOutage(
       @RequestParam(defaultValue = "200") int operations) {
-    return cassandra().runConsistencyOutageExperiment(operations);
+    return cassandraExperiments().runConsistencyOutageExperiment(operations);
   }
 
   @PostMapping("/cassandra/projections/recovery-demo")
@@ -208,17 +212,25 @@ public class ExperimentController {
       @RequestParam(defaultValue = "50") int pageSize,
       @RequestParam(defaultValue = "24") int hoursBack)
       throws Exception {
-    return cassandra()
+    return cassandraExperiments()
         .runLoadExperiment(component, threads, requestsPerThread, pageSize, hoursBack);
   }
 
   @GetMapping("/cassandra/compaction")
   public CassandraAuditService.CompactionInfo cassandraCompaction() {
-    return cassandra().readCompactionInfo();
+    return cassandraExperiments().readCompactionInfo();
   }
 
   private CassandraAuditService cassandra() {
     CassandraAuditService service = cassandraAudit.getIfAvailable();
+    if (service == null) {
+      throw new ValidationException("Cassandra отключена (library.cassandra.enabled=false)");
+    }
+    return service;
+  }
+
+  private CassandraExperimentService cassandraExperiments() {
+    CassandraExperimentService service = cassandraExperiments.getIfAvailable();
     if (service == null) {
       throw new ValidationException("Cassandra отключена (library.cassandra.enabled=false)");
     }
